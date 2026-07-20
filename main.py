@@ -148,9 +148,18 @@ def build_dataset(feature_scaled, raw_close):
 
 class GroupStockPredictor:
     """
-    같은 업종(TICKER_GROUPS) 티커들의 수익률 시퀀스를 한데 모아 앙상블 1세트를 학습한다.
+    같은 업종(TICKER_GROUPS) 티커들의 수익률 시퀀스를 한데 모아 앙상블을 학습한다.
     피처는 절대 가격이 아닌 로그수익률/로그 고점이격도라 서로 다른 종목·가격대를
     섞어도 스케일이 크게 어긋나지 않는다.
+
+    검증은 확장형(expanding) 워크포워드로 진행한다: 데이터 뒤쪽 test_ratio*n_folds
+    구간을 n_folds개로 나눠, 각 fold는 그 시점까지의 데이터로 학습하고 바로 다음
+    구간에서 평가한다. 가장 최근 fold(가장 많은 데이터로 학습한 모델)를 실제
+    추론(predict_next)에 쓰는 production 모델로 채택하고, 그 이전 fold들은
+    "이 성능이 시점에 따라 얼마나 흔들리는지"를 보여주는 참고 지표로만 쓴다.
+    각 fold 내부 학습에서는 학습 구간의 마지막 es_val_frac을 얼리스토핑 검증용으로
+    떼어 두고, patience epoch 동안 개선이 없으면 학습을 멈추고 가장 좋았던 가중치를
+    복원한다.
     """
     def __init__(self, group_name, tickers, device, num_ensemble=5, seed=SEED):
         self.group_name = group_name
@@ -162,6 +171,7 @@ class GroupStockPredictor:
         self.models = []
         self.features = ['LogReturn', 'LogDistToHigh']
         self.ticker_data = {}
+        self.fold_metrics = []  # [{"train_end":f, "test_end":f, "metrics":{ticker:{...}}}, ...]
 
     def fetch_all(self):
         end_date = datetime.today()
@@ -181,87 +191,121 @@ class GroupStockPredictor:
                 "raw_close": df['Close'].to_numpy().reshape(-1),
             }
 
-    def _split(self, feature_data, val_ratio=0.2):
-        return int(len(feature_data) * (1 - val_ratio))
+    def _region(self, ticker, start_frac, end_frac, context=0):
+        info = self.ticker_data[ticker]
+        n = len(info["feature_data"])
+        start_idx = max(0, int(n * start_frac) - context)
+        end_idx = int(n * end_frac)
+        return info["feature_data"][start_idx:end_idx], info["raw_close"][start_idx:end_idx]
 
-    def train(self, epochs=200, val_ratio=0.2):
-        # 스케일러는 각 티커의 "학습 구간"만 모아서 fit한다 (검증 구간 통계 누수 방지).
-        train_slices = [
-            info["feature_data"][:self._split(info["feature_data"], val_ratio)]
-            for info in self.ticker_data.values()
-        ]
-        self.scaler.fit(np.concatenate(train_slices, axis=0))
+    def _build_pool(self, scaler, slices):
+        X5s, X20s, ys = [], [], []
+        for feat, close in slices:
+            scaled = scaler.transform(feat)
+            X5, X20, y, _ = build_dataset(scaled, close)
+            X5s.append(X5)
+            X20s.append(X20)
+            ys.append(y)
+        return (
+            torch.tensor(np.concatenate(X5s), dtype=torch.float32),
+            torch.tensor(np.concatenate(X20s), dtype=torch.float32),
+            torch.tensor(np.concatenate(ys), dtype=torch.float32).unsqueeze(1),
+        )
 
-        X5_all, X20_all, y_all = [], [], []
-        for ticker in self.tickers:
-            info = self.ticker_data[ticker]
-            split = self._split(info["feature_data"], val_ratio)
-            train_scaled = self.scaler.transform(info["feature_data"][:split])
-            X5, X20, y, _ = build_dataset(train_scaled, info["raw_close"][:split])
-            X5_all.append(X5)
-            X20_all.append(X20)
-            y_all.append(y)
-
-        X_5 = torch.tensor(np.concatenate(X5_all), dtype=torch.float32)
-        X_20 = torch.tensor(np.concatenate(X20_all), dtype=torch.float32)
-        y = torch.tensor(np.concatenate(y_all), dtype=torch.float32).unsqueeze(1)
-
-        dataset = torch.utils.data.TensorDataset(X_5, X_20, y)
-        # 여러 종목의 시퀀스를 섞어 배치를 구성하므로(종목 순서로 쏠리지 않도록) shuffle=True.
-        loader = DataLoader(dataset, batch_size=32, shuffle=True)
-
-        self.models = []
+    def _train_one_model(self, X5_tr, X20_tr, y_tr, X5_es, X20_es, y_es, epochs, patience, seed):
+        torch.manual_seed(seed)
+        model = MultiWindowTransformer(feature_size=len(self.features)).to(self.device)
+        optimizer = optim.AdamW(model.parameters(), lr=0.0001)
         criterion = nn.HuberLoss()
 
-        for i in range(self.num_ensemble):
-            torch.manual_seed(self.seed + i)
-            print(f" [{self.group_name}] {i+1}/{self.num_ensemble}번 학습 중... (참여 종목: {', '.join(self.tickers)}, 샘플 {len(y)}개)")
+        loader = DataLoader(torch.utils.data.TensorDataset(X5_tr, X20_tr, y_tr), batch_size=32, shuffle=True)
+        X5_es_d, X20_es_d, y_es_d = X5_es.to(self.device), X20_es.to(self.device), y_es.to(self.device)
 
-            model = MultiWindowTransformer(feature_size=len(self.features)).to(self.device)
-            optimizer = optim.AdamW(model.parameters(), lr=0.0001)
+        best_loss = float('inf')
+        best_state = None
+        stale = 0
+        ran_epochs = epochs
 
+        for epoch in range(epochs):
             model.train()
-            for epoch in range(epochs):
-                for b_x5, b_x20, b_y in loader:
-                    b_x5, b_x20, b_y = b_x5.to(self.device), b_x20.to(self.device), b_y.to(self.device)
-                    optimizer.zero_grad()
-                    pred = model(b_x5, b_x20)
-                    loss = criterion(pred, b_y)
-                    loss.backward()
-                    optimizer.step()
-            self.models.append(model)
+            for b5, b20, by in loader:
+                b5, b20, by = b5.to(self.device), b20.to(self.device), by.to(self.device)
+                optimizer.zero_grad()
+                loss = criterion(model(b5, b20), by)
+                loss.backward()
+                optimizer.step()
 
-    def inverse_return(self, scaled_return_values):
-        scaled_return_values = np.asarray(scaled_return_values).reshape(-1)
-        dummy = np.zeros((len(scaled_return_values), len(self.features)))
-        dummy[:, 0] = scaled_return_values
-        return self.scaler.inverse_transform(dummy)[:, 0]
+            model.eval()
+            with torch.no_grad():
+                val_loss = criterion(model(X5_es_d, X20_es_d), y_es_d).item()
 
-    def _predict_returns_scaled(self, X_5, X_20):
-        X_5, X_20 = X_5.to(self.device), X_20.to(self.device)
+            if val_loss < best_loss - 1e-6:
+                best_loss = val_loss
+                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                stale = 0
+            else:
+                stale += 1
+                if stale >= patience:
+                    ran_epochs = epoch + 1
+                    break
+
+        model.load_state_dict(best_state)
+        return model, ran_epochs
+
+    def _fit_fold(self, train_end_frac, es_val_frac, epochs, patience, seed_base):
+        train_slices, es_slices = [], []
+        for ticker in self.tickers:
+            feat, close = self._region(ticker, 0.0, train_end_frac)
+            sub_train_end = int(len(feat) * (1 - es_val_frac))
+            train_slices.append((feat[:sub_train_end], close[:sub_train_end]))
+            ctx_start = max(0, sub_train_end - 20)
+            es_slices.append((feat[ctx_start:], close[ctx_start:]))
+
+        scaler = StandardScaler()
+        scaler.fit(np.concatenate([f for f, _ in train_slices], axis=0))
+
+        X5_tr, X20_tr, y_tr = self._build_pool(scaler, train_slices)
+        X5_es, X20_es, y_es = self._build_pool(scaler, es_slices)
+
+        models = []
+        for i in range(self.num_ensemble):
+            model, ran_epochs = self._train_one_model(
+                X5_tr, X20_tr, y_tr, X5_es, X20_es, y_es, epochs, patience, seed_base + i
+            )
+            print(f" [{self.group_name}] fold(<={train_end_frac:.0%}) 앙상블 {i+1}/{self.num_ensemble} "
+                  f"학습 완료 ({ran_epochs}/{epochs} epoch, 조기종료 patience={patience})")
+            models.append(model)
+
+        return scaler, models
+
+    @staticmethod
+    def _predict_scaled(models, device, X_5, X_20):
+        X_5, X_20 = X_5.to(device), X_20.to(device)
         preds = []
-        for model in self.models:
+        for model in models:
             model.eval()
             with torch.no_grad():
                 preds.append(model(X_5, X_20).cpu().numpy())
         return np.mean(preds, axis=0).reshape(-1)
 
-    def evaluate(self, val_ratio=0.2):
-        """티커별 홀드아웃 구간에서 RMSE/MAE(달러)와 방향 정확도를 계산한다."""
+    def _inverse_return(self, scaler, scaled_return_values):
+        scaled_return_values = np.asarray(scaled_return_values).reshape(-1)
+        dummy = np.zeros((len(scaled_return_values), len(self.features)))
+        dummy[:, 0] = scaled_return_values
+        return scaler.inverse_transform(dummy)[:, 0]
+
+    def _evaluate_fold(self, scaler, models, start_frac, end_frac):
         results = {}
         for ticker in self.tickers:
-            info = self.ticker_data[ticker]
-            split = self._split(info["feature_data"], val_ratio)
-            context_start = max(0, split - 20)
-            val_scaled = self.scaler.transform(info["feature_data"][context_start:])
-            val_raw_close = info["raw_close"][context_start:]
-            X5, X20, y, ref_close = build_dataset(val_scaled, val_raw_close)
+            feat, close = self._region(ticker, start_frac, end_frac, context=20)
+            scaled = scaler.transform(feat)
+            X5, X20, y, ref_close = build_dataset(scaled, close)
 
-            pred_scaled = self._predict_returns_scaled(
-                torch.tensor(X5, dtype=torch.float32), torch.tensor(X20, dtype=torch.float32)
+            pred_scaled = self._predict_scaled(
+                models, self.device, torch.tensor(X5, dtype=torch.float32), torch.tensor(X20, dtype=torch.float32)
             )
-            pred_return = self.inverse_return(pred_scaled)
-            true_return = self.inverse_return(y)
+            pred_return = self._inverse_return(scaler, pred_scaled)
+            true_return = self._inverse_return(scaler, y)
 
             pred_price = ref_close * np.exp(pred_return)
             true_price = ref_close * np.exp(true_return)
@@ -273,14 +317,53 @@ class GroupStockPredictor:
             results[ticker] = {"rmse": rmse, "mae": mae, "directional_accuracy": directional_acc, "n": len(true_price)}
         return results
 
+    def train(self, epochs=200, patience=15, n_folds=3, test_ratio=0.2, es_val_frac=0.2):
+        anchors = [1 - test_ratio * (n_folds - k) for k in range(n_folds + 1)]
+
+        self.fold_metrics = []
+        for k in range(n_folds):
+            train_end_frac, test_end_frac = anchors[k], anchors[k + 1]
+            print(f" [{self.group_name}] === fold {k+1}/{n_folds}: 학습 [0, {train_end_frac:.0%}) "
+                  f"-> 검증 [{train_end_frac:.0%}, {test_end_frac:.0%}) ===")
+
+            scaler, models = self._fit_fold(train_end_frac, es_val_frac, epochs, patience, seed_base=self.seed + k * 100)
+            metrics = self._evaluate_fold(scaler, models, train_end_frac, test_end_frac)
+            self.fold_metrics.append({"train_end": train_end_frac, "test_end": test_end_frac, "metrics": metrics})
+
+            if k == n_folds - 1:
+                # 가장 최근(가장 많은 데이터로 학습한) fold를 실제 추론용 production 모델로 채택.
+                self.scaler = scaler
+                self.models = models
+
+    def production_metrics(self):
+        return self.fold_metrics[-1]["metrics"]
+
+    def walk_forward_summary(self):
+        """티커별로 전체 fold의 RMSE/MAE/방향 정확도를 평균 내 시점 편차를 줄인 성능 추정치."""
+        summary = {t: {"rmse": [], "mae": [], "directional_accuracy": []} for t in self.tickers}
+        for fold in self.fold_metrics:
+            for t, m in fold["metrics"].items():
+                summary[t]["rmse"].append(m["rmse"])
+                summary[t]["mae"].append(m["mae"])
+                summary[t]["directional_accuracy"].append(m["directional_accuracy"])
+        return {
+            t: {
+                "rmse": float(np.mean(v["rmse"])),
+                "mae": float(np.mean(v["mae"])),
+                "directional_accuracy": float(np.mean(v["directional_accuracy"])),
+                "n_folds": len(v["rmse"]),
+            }
+            for t, v in summary.items()
+        }
+
     def predict_next(self, ticker):
         info = self.ticker_data[ticker]
         scaled = self.scaler.transform(info["feature_data"])
         recent_5 = torch.tensor(scaled[-5:], dtype=torch.float32).unsqueeze(0)
         recent_20 = torch.tensor(scaled[-20:], dtype=torch.float32).unsqueeze(0)
 
-        pred_scaled = self._predict_returns_scaled(recent_5, recent_20)
-        pred_return = self.inverse_return(pred_scaled)[0]
+        pred_scaled = self._predict_scaled(self.models, self.device, recent_5, recent_20)
+        pred_return = self._inverse_return(self.scaler, pred_scaled)[0]
 
         last_close = float(info["raw_close"][-1])
         pred_price = last_close * math.exp(pred_return)
@@ -296,23 +379,22 @@ def load_or_train_group(predictor):
         print(f"   -> [{predictor.group_name}] 오늘자 캐시된 모델을 로드합니다 (재학습 생략): {cache_path}")
         checkpoint = torch.load(cache_path, map_location=predictor.device, weights_only=False)
         predictor.scaler = checkpoint["scaler"]
+        predictor.fold_metrics = checkpoint["fold_metrics"]
         predictor.models = []
         for state_dict in checkpoint["model_states"]:
             model = MultiWindowTransformer(feature_size=len(predictor.features)).to(predictor.device)
             model.load_state_dict(state_dict)
             predictor.models.append(model)
-        return checkpoint["metrics"]
+        return
 
     predictor.train()
-    metrics = predictor.evaluate()
     torch.save({
         "scaler": predictor.scaler,
         "model_states": [m.state_dict() for m in predictor.models],
-        "metrics": metrics,
+        "fold_metrics": predictor.fold_metrics,
     }, cache_path)
-    return metrics
 
-def run_ticker_report(ticker, group_name, predictor, metrics, nlp_module):
+def run_ticker_report(ticker, group_name, predictor, nlp_module):
     print(f"\n🚀 [{ticker}] 분석 시작 (그룹: {group_name})")
 
     today_sentiment = nlp_module.get_daily_sentiment(ticker)
@@ -323,13 +405,17 @@ def run_ticker_report(ticker, group_name, predictor, metrics, nlp_module):
     last_close, pred_price = predictor.predict_next(ticker)
     change = pred_price - last_close
     change_pct = (change / last_close) * 100
-    m = metrics[ticker]
+
+    prod = predictor.production_metrics()[ticker]
+    wf = predictor.walk_forward_summary()[ticker]
 
     print("\n==========================================")
     print(f" 🤖 [{ticker}] AI 주가 예측 리포트 (그룹 공유 모델: {group_name})")
     print("==========================================")
-    print(f"▶ 검증 구간(최근 {m['n']}거래일 홀드아웃) 성능")
-    print(f"   RMSE: ${m['rmse']:.2f} / MAE: ${m['mae']:.2f} / 방향 정확도: {m['directional_accuracy']*100:.1f}%")
+    print(f"▶ 최종 모델 성능(가장 최근 홀드아웃 {prod['n']}거래일, 실제 추론에 쓰는 모델)")
+    print(f"   RMSE: ${prod['rmse']:.2f} / MAE: ${prod['mae']:.2f} / 방향 정확도: {prod['directional_accuracy']*100:.1f}%")
+    print(f"▶ 워크포워드 평균({wf['n_folds']}개 구간, 시점에 따른 성능 변동까지 반영)")
+    print(f"   RMSE: ${wf['rmse']:.2f} / MAE: ${wf['mae']:.2f} / 방향 정확도: {wf['directional_accuracy']*100:.1f}%")
     print("------------------------------------------")
     print(f"▶ 직전 정규장 종가: ${last_close:.2f}")
     sign = "🔥 상승 예상 📈" if change > 0 else "❄️ 하락 예상 📉"
@@ -352,7 +438,7 @@ if __name__ == "__main__":
         print(f"\n===== 그룹 [{group_name}] : {', '.join(tickers)} =====")
         predictor = GroupStockPredictor(group_name, tickers, device, num_ensemble=5)
         predictor.fetch_all()
-        metrics = load_or_train_group(predictor)
+        load_or_train_group(predictor)
 
         for ticker in tickers:
-            run_ticker_report(ticker, group_name, predictor, metrics, global_nlp_module)
+            run_ticker_report(ticker, group_name, predictor, global_nlp_module)
